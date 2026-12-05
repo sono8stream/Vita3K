@@ -98,6 +98,8 @@ struct SpirvShaderParameters {
 
     int literal_buffer_sa_offset = -1;
     int literal_buffer_base;
+    // A copy of the literal buffer words, for the reads at an offset from registers, 0 without one
+    spv::Id literal_buffer = 0;
 
     int thread_buffer_sa_offset = -1;
     int thread_buffer_base;

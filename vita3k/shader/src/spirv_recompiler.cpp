@@ -36,6 +36,7 @@
 #include <spirv_glsl.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <list>
@@ -863,6 +864,23 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
     }
 }
 
+// The literal buffer words, as raw bits so that integer tables keep their values
+static spv::Id create_literal_buffer(spv::Builder &b, const SceGxmProgram &program) {
+    if (program.literal_buffer_count == 0)
+        return spv::NoResult;
+
+    const spv::Id u32 = b.makeUintType(32);
+    const uint8_t *data = program.literal_buffer_data();
+    std::vector<spv::Id> words(program.literal_buffer_count);
+    for (uint32_t i = 0; i < program.literal_buffer_count; i++) {
+        uint32_t word;
+        std::memcpy(&word, data + i * sizeof(uint32_t), sizeof(uint32_t));
+        words[i] = b.makeUintConstant(word);
+    }
+    const spv::Id array_type = b.makeArrayType(u32, b.makeUintConstant(program.literal_buffer_count), sizeof(uint32_t));
+    return b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, array_type, "literal_buffer", b.makeCompositeConstant(array_type, words));
+}
+
 // For uniform buffer resigned in registers
 static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_bank, spv::Id block, spv::Id ite, const int start, const int vec4_count) {
     int start_in_vec4_granularity = start / 4;
@@ -1353,6 +1371,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                            } else if (s.index == SCE_GXM_LITERAL_BUFFER) {
                                spv_params.literal_buffer_sa_offset = input.offset;
                                spv_params.literal_buffer_base = s.base;
+                               spv_params.literal_buffer = create_literal_buffer(b, program);
                            } else if (s.index == SCE_GXM_THREAD_BUFFER) {
                                spv_params.thread_buffer_sa_offset = input.offset;
                                spv_params.thread_buffer_base = s.base;

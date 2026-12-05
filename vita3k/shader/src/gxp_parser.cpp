@@ -17,6 +17,7 @@
 
 #include <gxm/functions.h>
 #include <shader/gxp_parser.h>
+#include <shader/usse_decoder_helpers.h>
 #include <shader/usse_types.h>
 #include <util/align.h>
 #include <util/log.h>
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <map>
 #include <tuple>
+#include <vector>
 
 namespace shader {
 
@@ -74,6 +76,27 @@ std::tuple<DataType, std::string> get_parameter_type_store_and_name(const SceGxm
     default:
         return std::make_tuple(DataType::UNK, "unk");
     }
+}
+
+// Whether a load or store of the program reads its address from a register other than the base
+// registers of the in-memory buffers, at sa_bases. Such an address comes from pointer arithmetic on a
+// base, like a table the shader indexes by vertex, so the size its parameters declare doesn't bound it.
+static bool uses_computed_buffer_address(const SceGxmProgram &program, const std::vector<uint32_t> &sa_bases) {
+    const auto scan = [&](const uint64_t *inst, const uint64_t *end) {
+        for (; inst < end; inst++) {
+            const uint64_t op = (*inst >> 59) & 0b11111;
+            // LDR and STR
+            if (op != 0b11101 && op != 0b11110)
+                continue;
+            Operand src0;
+            decode_src0(src0, (*inst >> 14) & 0b1111111, (*inst >> 34) & 1, (*inst >> 50) & 1, false, 7, false);
+            if (src0.bank != RegisterBank::SECATTR || std::ranges::find(sa_bases, src0.num) == sa_bases.end())
+                return true;
+        }
+        return false;
+    };
+    return scan(program.primary_program_start(), program.primary_program_start() + program.primary_program_instr_count)
+        || scan(program.secondary_program_start(), program.secondary_program_end());
 }
 
 ProgramInput get_program_input(const SceGxmProgram &program) {
@@ -208,8 +231,22 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
         }
     }
 
+    // The base registers of the buffers the program reads from memory
+    std::vector<uint32_t> buffer_sa_bases;
+    {
+        const auto buffer_container = gxp::get_container_by_index(program, 19);
+        const uint32_t base_offset = buffer_container ? buffer_container->base_sa_offset : 0;
+        for (size_t i = 0; i < program.uniform_buffer_count; ++i)
+            buffer_sa_bases.push_back(base_offset + program.uniform_buffer()[i].ldst_base_offset);
+    }
+    const bool computed_buffer_address = program.uniform_buffer_count > 0 && uses_computed_buffer_address(program, buffer_sa_bases);
+
     for (auto &[index, buffer] : uniform_buffers) {
         static constexpr std::uint32_t MAXIMUM_GXP_ARRAY_SIZE = 1024;
+        // Jikkyou Powerful Pro Yakyuu 2018 declares its crowd's gridInfo as one float4, and reads a block
+        // of it at a vertex-selected offset
+        if (computed_buffer_address && index < SCE_GXM_MAX_UNIFORM_BUFFERS)
+            buffer.size = std::max<uint32_t>(buffer.size, SCE_GXM_MAX_UB_IN_FLOAT_UNIT);
         if ((((investigated_ub & (1 << index)) == 0) && seems_symbols_stripped) || (buffer.size == MAXIMUM_GXP_ARRAY_SIZE)) {
             // Symbols stripped shader with uniform buffer not referencing any uniform parameters, or
             // buffer that has the potential of outsizing 1024 (due to limits on the size variable), will

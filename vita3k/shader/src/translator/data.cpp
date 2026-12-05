@@ -647,7 +647,7 @@ bool USSETranslatorVisitor::vldst(
         disasm::operand_to_str(inst.opr.src1, 0b1, src1_offset), is_store ? "0" : disasm::operand_to_str(inst.opr.src2, 0b1, src2_offset), current_bytes_to_fetch);
 
     // check if we handle this literal or texture read
-    auto check_for_literal_texture_read = [&]() {
+    auto check_for_literal_texture_read = [&](bool dynamic_offset) {
         if (mask_count > 0) {
             LOG_ERROR("Unimplemented literal buffer access with repeat");
             return false;
@@ -656,7 +656,7 @@ bool USSETranslatorVisitor::vldst(
             LOG_ERROR("Unimplemented non-f32 literal buffer access");
             return false;
         }
-        if (inst.opr.src1.bank != RegisterBank::IMMEDIATE || inst.opr.src2.bank != RegisterBank::IMMEDIATE) {
+        if (!dynamic_offset && (inst.opr.src1.bank != RegisterBank::IMMEDIATE || inst.opr.src2.bank != RegisterBank::IMMEDIATE)) {
             LOG_ERROR("Unimplemented non-immediate literal buffer access");
             return false;
         }
@@ -671,7 +671,7 @@ bool USSETranslatorVisitor::vldst(
     if (inst.opr.src0.bank == RegisterBank::SECATTR && inst.opr.src0.num == m_spirv_params.texture_buffer_sa_offset) {
         // We are reading the texture buffer
 
-        if (!check_for_literal_texture_read())
+        if (!check_for_literal_texture_read(false))
             return true;
 
         int offset = (m_spirv_params.texture_buffer_base + inst.opr.src1.num + inst.opr.src2.num) / sizeof(uint32_t);
@@ -684,9 +684,30 @@ bool USSETranslatorVisitor::vldst(
         continue;
     } else if (inst.opr.src0.bank == RegisterBank::SECATTR && inst.opr.src0.num == m_spirv_params.literal_buffer_sa_offset) {
         // We are reading the literal buffer
+        const bool dynamic_offset = inst.opr.src1.bank != RegisterBank::IMMEDIATE || inst.opr.src2.bank != RegisterBank::IMMEDIATE;
 
-        if (!check_for_literal_texture_read())
+        if (!check_for_literal_texture_read(dynamic_offset && m_spirv_params.literal_buffer != spv::NoResult))
             return true;
+
+        if (dynamic_offset) {
+            // An offset from registers, like a table indexed by vertex: read the literal buffer copy the
+            // shader holds. As for the other buffers, a register offset is in bytes from 0x10000, so
+            // only its low half counts.
+            const spv::Id i32_type = m_b.makeIntType(32);
+            spv::Id offset = load(inst.opr.src1, 0b1, 0);
+            if (inst.opr.src1.bank != RegisterBank::IMMEDIATE)
+                offset = m_b.createBinOp(spv::OpBitwiseAnd, i32_type, offset, m_b.makeIntConstant(0xFFFF));
+            offset = m_b.createBinOp(spv::OpIAdd, i32_type, offset, load(inst.opr.src2, 0b1, 0));
+            offset = m_b.createBinOp(spv::OpIAdd, i32_type, offset, m_b.makeIntConstant(m_spirv_params.literal_buffer_base));
+
+            // A read outside of the buffer takes its nearest word
+            spv::Id index = m_b.createBinOp(spv::OpShiftRightArithmetic, i32_type, offset, m_b.makeIntConstant(2));
+            index = m_b.createBuiltinCall(i32_type, std_builtins, GLSLstd450SClamp,
+                { index, m_b.makeIntConstant(0), m_b.makeIntConstant(static_cast<int>(m_program.literal_buffer_count) - 1) });
+            const spv::Id word = m_b.createLoad(utils::create_access_chain(m_b, spv::StorageClassPrivate, m_spirv_params.literal_buffer, { index }), spv::NoPrecision);
+            store(to_store, m_b.createUnaryOp(spv::OpBitcast, m_b.makeFloatType(32), word), 0b1);
+            continue;
+        }
 
         int offset = m_spirv_params.literal_buffer_base + inst.opr.src1.num + inst.opr.src2.num;
         const uint8_t *literal_buffer = m_program.literal_buffer_data();
