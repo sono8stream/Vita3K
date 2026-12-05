@@ -101,6 +101,28 @@ void ThreadState::enter_wait(WaitTarget target) {
     wait_target = target;
     vfp_area.save(cpu->get_context());
     update_status(ThreadStatus::waiting);
+    // The wait switches the thread out, so the next one of its core and priority runs
+    free_core_slot();
+}
+
+void ThreadState::take_core_slot(CoreSlot *slot) {
+    if (!slot)
+        return;
+    std::unique_lock<std::mutex> lock(slot->mutex);
+    slot->cv.wait(lock, [&] { return !slot->taken; });
+    slot->taken = true;
+    held_core_slot = slot;
+}
+
+void ThreadState::free_core_slot() {
+    CoreSlot *const slot = std::exchange(held_core_slot, nullptr);
+    if (!slot)
+        return;
+    {
+        const std::lock_guard<std::mutex> lock(slot->mutex);
+        slot->taken = false;
+    }
+    slot->cv.notify_one();
 }
 
 void ThreadState::make_ready() {
@@ -365,6 +387,16 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
     // Whether this level's guest code last stopped right after a kernel call, which a ForVM hold
     // before its next guest code reports. Each level has its own, a nested call doesn't change it.
     bool after_kernel_call = from_kernel_call;
+    // A level that takes the core slot gives it back when it returns, a nested one leaves the slot of
+    // the level it runs in
+    struct SlotRelease {
+        ThreadState &thread;
+        const bool held_before = thread.held_core_slot != nullptr;
+        ~SlotRelease() {
+            if (!held_before)
+                thread.free_core_slot();
+        }
+    } slot_release{ *this };
     while (true) {
         // Park until the thread runs: dormant between starts, or busy elsewhere for a call that
         // another host thread makes
@@ -382,8 +414,10 @@ std::optional<uint32_t> ThreadState::run_guest(std::unique_lock<std::mutex> &loc
         if (exiting())
             return std::nullopt;
         const bool step = step_requested;
+        CoreSlot *const slot = held_core_slot ? nullptr : kernel.core_slot(affinity_mask, priority);
 
         lock.unlock();
+        take_core_slot(slot);
         const GuestExit exit = cpu->run(step ? CPUState::RunMode::single_step : CPUState::RunMode::run);
         if (step) {
             lock.lock();
@@ -615,6 +649,8 @@ void ThreadState::stop_for_holds(std::unique_lock<std::mutex> &lock) {
     if (in_call)
         vfp_area.save(cpu->get_context());
     parked = true;
+    // A held thread is switched out, and the others of its core and priority run meanwhile
+    free_core_slot();
     cv.notify_all();
     // The holds can change while the thread waits
     cv.wait(lock, [&] { return !held(); });
@@ -639,6 +675,7 @@ ThreadState::HostWait::HostWait(ThreadState &thread, std::optional<WaitTarget> s
     : thread(thread) {
     const std::lock_guard<std::mutex> lock(thread.thread_mutex);
     thread.host_waiting = true;
+    thread.free_core_slot();
     if (shown)
         thread.enter_wait(*shown);
     else

@@ -34,6 +34,7 @@
 #include <SDL3/SDL_thread.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <utility>
 
@@ -164,6 +165,18 @@ uint64_t KernelState::process_time_at(uint64_t clock_time) const {
 ThreadStateRef KernelState::get_thread(SceUID thread_id) {
     // A deleted thread stays in threads until its host thread ends, but it left the object table
     return objects.find<ThreadState>(thread_id);
+}
+
+CoreSlot *KernelState::core_slot(SceInt32 affinity_mask, int priority) {
+    // The default mask and masks of more cores leave the thread free to run beside the others
+    const SceInt32 cores = affinity_mask & SCE_KERNEL_CPU_MASK_USER_ALL;
+    if (cores == 0 || !std::has_single_bit(static_cast<uint32_t>(cores)))
+        return nullptr;
+    const std::lock_guard<std::mutex> lock(core_slots_mutex);
+    std::unique_ptr<CoreSlot> &slot = core_slots[{ cores, priority }];
+    if (!slot)
+        slot = std::make_unique<CoreSlot>();
+    return slot.get();
 }
 
 ThreadStateRef KernelState::create_thread(MemState &mem, const char *name, ThreadEntry entry, int init_priority, SceInt32 affinity_mask, int stack_size, SceUInt32 attr) {

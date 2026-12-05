@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -176,6 +177,15 @@ using FuncBindingInfos = std::multimap<uint32_t, FuncBindingInfo>;
 
 using ModuleUidByNid = std::map<uint32_t, uint32_t>;
 
+// The guest code run of the threads bound to one user core at one priority. The console never
+// preempts such a thread for another of the same core and priority, which only runs once the first
+// waits, so games share data between them without a lock. Only one of them runs guest code at a time.
+struct CoreSlot {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool taken = false;
+};
+
 struct KernelState {
     KernelState();
 
@@ -217,6 +227,12 @@ struct KernelState {
     bool cpu_opt;
     CorenumAllocator corenum_allocator;
     CallImportFunc call_import;
+
+    // The slot of the threads bound to the one user core of affinity_mask at priority, null for a
+    // mask that allows more cores. A slot lives as long as the kernel.
+    CoreSlot *core_slot(SceInt32 affinity_mask, int priority);
+    std::mutex core_slots_mutex;
+    std::map<std::pair<SceInt32, int>, std::unique_ptr<CoreSlot>> core_slots;
 
     // Thumb NOP and WFI that guest functions called by the kernel return to
     Block halt_instruction;

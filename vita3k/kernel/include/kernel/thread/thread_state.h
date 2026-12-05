@@ -43,6 +43,7 @@ using HostEntry = std::function<uint32_t(ThreadState &)>;
 // What a thread runs when it starts: guest code at an address, or host code
 using ThreadEntry = std::variant<Ptr<const void>, HostEntry>;
 struct KernelState;
+struct CoreSlot;
 class Callback;
 using CallbackRef = Ref<Callback>;
 class EventFlag;
@@ -321,6 +322,12 @@ private:
     bool stopped_in_kernel_call() const { return status == ThreadStatus::waiting || status == ThreadStatus::ready || (parked && stopped_after_kernel_call); }
     // Waits with thread_mutex held through lock until nothing holds the thread, parked meanwhile
     void stop_for_holds(std::unique_lock<std::mutex> &lock);
+    // Takes slot, the one of the thread's single core and priority, before guest code, blocking while
+    // another thread of the same core and priority runs. With no lock held. Nothing for a null slot.
+    void take_core_slot(CoreSlot *slot);
+    // Lets the next thread of the same core and priority run, as a wait or a hold switches this one
+    // out. Nothing for a thread that holds no slot.
+    void free_core_slot();
     // Whether the thread may run guest code now, or kernel code that changes its registers
     bool runs() const { return status == ThreadStatus::running && !parked && !host_waiting; }
     // Asks the thread to end, keeping a stronger request already made
@@ -463,6 +470,9 @@ private:
     bool parked = false;
     // Blocked in a host wait inside an export
     bool host_waiting = false;
+    // The core slot the thread runs guest code in, null when it holds none. Only the thread itself
+    // touches it.
+    CoreSlot *held_core_slot = nullptr;
 };
 
 ThreadState *Waitable::find_waiter(std::predicate<ThreadState &> auto pick) {
