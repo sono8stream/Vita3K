@@ -153,6 +153,10 @@ struct TrappedBuffer {
     // no need for it to be atomic
     bool dirty = false;
     uint8_t *mapped_location;
+    // The whole pages that the trap covers. A write to the rest of the buffer, in the pages it shares
+    // at its ends, isn't caught, so each access copies that rest again.
+    Address protected_start = 0;
+    Address protected_end = 0;
 
     TrappedBuffer() {}
 };

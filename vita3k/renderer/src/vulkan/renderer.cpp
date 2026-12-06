@@ -1891,14 +1891,30 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         return &temp_buffer;
     }
 
+    // Copies the parts of the buffer outside the trapped pages, which a write may have changed unseen
+    const auto copy_untrapped = [&](TrappedBuffer &buffer) {
+        // a buffer that was never mapped has nothing trapped and nowhere to copy to
+        if (buffer.protected_end == 0)
+            return;
+        const Address end = addr + size;
+        const Address head_end = std::min(std::max(buffer.protected_start, addr), end);
+        if (head_end > addr)
+            memcpy(buffer.mapped_location, Ptr<void>(addr).get(mem), head_end - addr);
+        const Address tail_start = std::max(std::min(buffer.protected_end, end), head_end);
+        if (end > tail_start)
+            memcpy(buffer.mapped_location + (tail_start - addr), Ptr<void>(tail_start).get(mem), end - tail_start);
+    };
+
     auto it = trapped_buffers.find(addr);
     bool is_new = false;
     if (it != trapped_buffers.end()) {
         // must check if everything match
         TrappedBuffer &buffer = it->second;
-        if (!buffer.dirty && buffer.size >= size)
-            // nothing to change
+        if (!buffer.dirty && buffer.size >= size) {
+            // only the untrapped ends can have changed
+            copy_untrapped(buffer);
             return &it->second;
+        }
     } else {
         it = trapped_buffers.emplace(std::piecewise_construct, std::forward_as_tuple(addr), std::forward_as_tuple()).first;
         is_new = true;
@@ -1944,6 +1960,8 @@ TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemSta
         it->second.dirty = true;
         return true;
     });
+    it->second.protected_start = aligned_addr;
+    it->second.protected_end = aligned_addr + aligned_size;
 
     // copy back the data as it was non-existent or dirty
     memcpy(it->second.mapped_location, Ptr<void>(addr).get(mem), size);
